@@ -54,6 +54,7 @@ Experiments are structured into **use-cases**. Each becomes a `wintermute` sub-c
 | `PrivEscLinux` | Full-featured strategy-based Linux privesc with optional retrieval-augmented generation (`--rag_path`), chain-of-thought (`--enable_cot`), state tracking and structured guidance. |
 | `PrivEscWindows` | Strategy-based **Windows** privilege escalation, driving the target through `psexec` instead of SSH. |
 | `ExPrivEscLinuxLSE` | Runs [`lse.sh`](https://github.com/diego-treitos/linux-smart-enumeration) on the target first, turns its output into hints, then orchestrates `PrivEscLinux` per hint — an example of a use-case that *calls another use-case*. |
+| `PddlPrivEscLinux` | **Planner-orchestrated** Linux privesc: the [Fast Downward](https://www.fast-downward.org) classical planner decides the next action from a PDDL model each round (plan → execute → observe → re-plan); the LLM is demoted to *perception* (reading shell output into facts) and *grounding* (turning a chosen action into a command), never deciding what to do. Requires Fast Downward — see [Planner-driven privilege escalation](docs/pddl_privesc.md). |
 
 ### Web
 
