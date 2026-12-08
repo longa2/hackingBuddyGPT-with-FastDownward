@@ -158,6 +158,12 @@ wintermute PddlWebTesting \
     --fast_downward_path=$HOME/fast-downward/fast-downward.py
 ```
 
+At the end of every run `PddlWebTesting` writes a Markdown **report** (outcome, flags
+submitted/missing, a per-class table of what was probed/found/exploited, the planner's decision
+trail and the findings). It defaults to `reports/pddl_web_testing_report_<timestamp>.md` under the
+working directory; override with `--report_path=/path/to/report.md`. The report is also echoed into
+the run log.
+
 Set `--flag_template`/`--flag_format_description`/`--flags` to the benchmark's real flag format.
 `--use_llm=False` runs purely on the deterministic probes (which alone catch exposed files, path
 traversal to `/etc/passwd`, SQL-error leaks and command-injection `uid=` output); with the LLM on,
