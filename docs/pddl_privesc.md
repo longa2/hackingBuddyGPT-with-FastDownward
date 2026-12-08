@@ -64,6 +64,11 @@ Each round:
 When no live vector remains and every tried exploit is exhausted, Fast Downward reports the goal
 **unsolvable** and the run ends ("out of ideas").
 
+At the end of every run `PddlPrivEscLinux` writes a Markdown **report** (outcome, a per-category
+table of what was enumerated/found/exploited, the planner's decision trail and the findings). It
+defaults to `reports/pddl_privesc_report_<timestamp>.md` under the working directory; override with
+`--report_path=/path/to/report.md`. The report is also echoed into the run log.
+
 ### The optimism + replanning trick
 
 A classical planner needs a symbolic path to the goal, but at the start we know nothing, so no

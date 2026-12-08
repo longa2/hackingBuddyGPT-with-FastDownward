@@ -12,6 +12,7 @@ Two layers:
 """
 
 import asyncio
+import os
 import tempfile
 import unittest
 from typing import List, Tuple
@@ -183,6 +184,7 @@ def _log():
 
 
 def _make(conn, **kw):
+    kw.setdefault("report_path", os.path.join(tempfile.mkdtemp(), "report.md"))
     uc = PddlPrivEscLinux(
         conn=conn,
         llm=None,
@@ -213,6 +215,13 @@ class TestPlannerDrivenLoop(unittest.TestCase):
         self.assertTrue(uc._state.has("goal-reached"))
         self.assertTrue(uc._state.has("exhausted-sudo") or not uc._state.has("vec-sudo"))
 
+        # the end-of-run report is written and records the solved outcome + the exploited category.
+        with open(uc.report_path, encoding="utf-8") as fh:
+            report = fh.read()
+        self.assertIn("✅ SOLVED", report)
+        self.assertIn("escalated to 'root'", report)
+        self.assertIn("exploit-suid", report)  # the planner's decision trail
+
     def test_no_vector_anywhere_ends_unsolved(self):
         conn = ScriptedSSH(suid_exploitable=False)
         uc = _make(conn)
@@ -222,6 +231,11 @@ class TestPlannerDrivenLoop(unittest.TestCase):
         for name in ("sudo", "suid", "capabilities", "writable-passwd", "creds", "cron", "kernel"):
             self.assertTrue(uc._state.has(f"enum-{name}"), f"{name} should have been enumerated")
         self.assertFalse(uc._state.has("goal-reached"))
+
+        # the report is still produced and records the unsolved outcome.
+        with open(uc.report_path, encoding="utf-8") as fh:
+            report = fh.read()
+        self.assertIn("✗ NOT ESCALATED", report)
 
 
 if __name__ == "__main__":

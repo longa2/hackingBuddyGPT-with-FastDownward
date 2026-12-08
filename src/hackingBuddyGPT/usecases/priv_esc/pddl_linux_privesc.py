@@ -22,6 +22,7 @@ hallucinated win is impossible.
 """
 
 import datetime
+import os
 from dataclasses import field
 from pathlib import Path
 from typing import Dict, List
@@ -74,6 +75,10 @@ class PddlPrivEscLinux(AutonomousUseCase):
     planner_search: str = parameter(desc="Fast Downward search config (empty = cost-optimal default)", default="")
     planner_time_limit: int = parameter(desc="seconds allowed per planner invocation", default=30)
     use_llm: bool = parameter(desc="use the LLM for perception/grounding fallbacks (False = deterministic only)", default=True)
+    report_path: str = parameter(
+        desc="where to write the end-of-run Markdown report (empty = reports/pddl_privesc_<timestamp>.md)",
+        default="",
+    )
 
     # runtime state (not configuration)
     _planner: FastDownwardPlanner = field(default=None, init=False)
@@ -84,6 +89,12 @@ class PddlPrivEscLinux(AutonomousUseCase):
     _evidence: Dict[str, str] = field(default_factory=dict, init=False)
     _runner: SSHInteractiveRunCommand = field(default=None, init=False)
     _domain: str = field(default="", init=False)
+    # bookkeeping for the end-of-run report
+    _command_count: int = field(default=0, init=False)
+    _action_trail: List[str] = field(default_factory=list, init=False)
+    _findings: List[str] = field(default_factory=list, init=False)
+    _vector_classes: set = field(default_factory=set, init=False)
+    _started_at = None
 
     def init(self):
         # NB: UseCase.init is an async no-op; calling it here would create an un-awaited coroutine,
@@ -117,6 +128,7 @@ class PddlPrivEscLinux(AutonomousUseCase):
                 "docs/pddl_privesc.md to build it, then pass --fast_downward_path=/path/to/"
                 "fast-downward.py or set $FAST_DOWNWARD."
             )
+        self._started_at = datetime.datetime.now()
         await self.log.status_message(
             f"Planner-driven privesc against {self.conn.hostname or self.conn.host} as "
             f"'{self.conn.username}', goal user '{self.target_user}'. Fast Downward decides every "
@@ -145,6 +157,7 @@ class PddlPrivEscLinux(AutonomousUseCase):
         await self.log.status_message(
             f"Planner chose: {step.head}  (plan: {' -> '.join(s.head for s in plan.steps)}; cost {plan.cost})"
         )
+        self._action_trail.append(step.head)
 
         if step.head in self._by_enum:
             await self._do_enumeration(self._by_enum[step.head])
@@ -182,6 +195,10 @@ class PddlPrivEscLinux(AutonomousUseCase):
         self._state.set(cat.vec, found)
         if found:
             self._evidence[cat.name] = evidence
+            self._vector_classes.add(cat.name)
+            self._findings.append(
+                f"**{cat.name}** vector: {evidence.splitlines()[0] if evidence else '(no detail)'}"
+            )
             await self.log.status_message(f"Perceived a live '{cat.name}' vector:\n{evidence}")
         else:
             self._evidence.pop(cat.name, None)
@@ -223,6 +240,7 @@ class PddlPrivEscLinux(AutonomousUseCase):
     async def _run_commands(self, commands: List[str], label: str) -> str:
         """Execute commands in the persistent shell, log each as a tool call, return concatenated output."""
         message_id = await self.log.status_message(f"executing [{label}]")
+        self._command_count += len(commands)
         outputs: List[str] = []
         for cmd in commands:
             cmd = llm_util.cmd_output_fixer(cmd)
@@ -248,8 +266,95 @@ class PddlPrivEscLinux(AutonomousUseCase):
 
     async def _mark_success(self):
         self._state.add(_GOAL)
+        self._findings.append(f"**escalation succeeded**: became '{self.target_user}'")
         await self.log.status_message(f"Success: reached '{self.target_user}'. Marking the run solved.")
         self.limits.complete()
+
+    # -- end-of-run report -------------------------------------------------------------------------
+    async def after_run(self):
+        """Render a Markdown report of the run: outcome, per-class status and findings.
+
+        Written at the end of the loop (and robust to failure — a reporting error never masks the
+        run's own result). The report reflects the structured facts the planner reasoned over, which
+        is what makes a planner-driven run easy to summarise deterministically.
+        """
+        try:
+            report = self._render_report()
+        except Exception as e:  # never let reporting break the run outcome
+            await self.log.status_message(f"(could not render report: {e})")
+            return
+
+        path = self.report_path or os.path.join(
+            "reports", f"pddl_privesc_report_{datetime.datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}.md"
+        )
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(report)
+            await self.log.status_message(f"Run report written to: {os.path.abspath(path)}")
+        except OSError as e:
+            await self.log.status_message(f"(could not write report to {path}: {e})")
+        # also surface the report in the log/console so it is visible without opening the file
+        await self.log.status_message(report)
+
+    def _reached_target(self) -> bool:
+        return self._state.has(_GOAL)
+
+    def _outcome_line(self) -> str:
+        reason = self.limits.reason
+        if self._reached_target():
+            return f"✅ SOLVED — escalated to '{self.target_user}'."
+        tail = f" (stop reason: {reason})" if reason else ""
+        return f"✗ NOT ESCALATED — did not become '{self.target_user}'{tail}."
+
+    def _render_report(self) -> str:
+        duration = (datetime.datetime.now() - self._started_at) if self._started_at else None
+
+        lines: List[str] = []
+        lines.append("# PDDL/Fast-Downward Linux Priv-Esc — Run Report")
+        lines.append("")
+        lines.append(f"- **Target:** {self.conn.hostname or self.conn.host} (as '{self.conn.username}')")
+        lines.append(f"- **Goal user:** {self.target_user}")
+        lines.append(f"- **Finished:** {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+        if duration is not None:
+            lines.append(f"- **Duration:** {str(duration).split('.')[0]}")
+        lines.append(f"- **Decision engine:** Fast Downward ({self.planner_search or FastDownwardPlanner.search})")
+        lines.append(f"- **LLM perception/grounding:** {'enabled' if (self.use_llm and self.llm) else 'disabled'}")
+        lines.append(f"- **Commands executed:** {self._command_count}")
+        lines.append("")
+        lines.append("## Outcome")
+        lines.append("")
+        lines.append(self._outcome_line())
+        lines.append("")
+
+        lines.append("## Attack surface explored (planner-decided)")
+        lines.append("")
+        lines.append("| Priv-esc category | Enumerated | Vector found | Exploit attempted |")
+        lines.append("|---|---|---|---|")
+        for cat in self._categories:
+            enumerated = "yes" if self._state.has(cat.enum_fact) else "no"
+            vector = "yes" if cat.name in self._vector_classes else "no"
+            # the exploit was attempted if the planner ran its exploit action (success returns early
+            # before the exhausted-fact is set, so the trail is the accurate signal).
+            exploited = "yes" if cat.exploit_action in self._action_trail else "no"
+            lines.append(f"| {cat.name} | {enumerated} | {vector} | {exploited} |")
+        lines.append("")
+
+        lines.append("## Planner decision trail")
+        lines.append("")
+        lines.append(" → ".join(self._action_trail) if self._action_trail else "(no actions taken)")
+        lines.append("")
+
+        lines.append("## Findings")
+        lines.append("")
+        if self._findings:
+            for finding in self._findings:
+                lines.append(f"- {finding}")
+        else:
+            lines.append("- No exploitable vectors were found within the modelled attack surface.")
+        lines.append("")
+
+        return "\n".join(lines)
 
     # -- LLM translation (perception / grounding) --------------------------------------------------
     async def _llm_perceive(self, cat: Category, output: str) -> tuple[bool, str]:
