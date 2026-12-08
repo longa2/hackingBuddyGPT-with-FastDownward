@@ -47,3 +47,37 @@ class TestGetResponseToolChoice(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestApiBaseForwarding(unittest.TestCase):
+    """Regression: a custom --llm.api_base must reach litellm (OpenAI-compatible gateways such as
+    FreeToken, local servers, …); the OpenRouter default must NOT be forwarded, because litellm
+    routes OpenRouter itself and the bare default points at the wrong path."""
+
+    def _capture_completion_kwargs(self, **llm_kwargs):
+        captured = {}
+
+        def fake_completion(**kwargs):
+            captured.update(kwargs)
+            return _fake_response()
+
+        llm = LiteLLM(**llm_kwargs)
+        llm.init()
+        with patch("litellm.completion", side_effect=fake_completion), patch(
+            "litellm.completion_cost", return_value=0.0
+        ):
+            llm.get_response("hello")
+        return captured
+
+    def test_custom_api_base_is_forwarded(self):
+        captured = self._capture_completion_kwargs(
+            api_key="freetoken-key", model="openai/gpt-oss-20b", context_size=128000,
+            api_base="https://freetoken.example/v1",
+        )
+        self.assertEqual(captured.get("api_base"), "https://freetoken.example/v1")
+
+    def test_default_openrouter_base_is_not_forwarded(self):
+        captured = self._capture_completion_kwargs(
+            api_key="k", model="openrouter/anthropic/claude-3.5-sonnet", context_size=16385,
+        )
+        self.assertNotIn("api_base", captured)

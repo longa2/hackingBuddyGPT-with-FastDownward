@@ -10,6 +10,13 @@ from hackingBuddyGPT.utils import LLM, LLMResult, configurable
 from hackingBuddyGPT.utils.configurable import parameter
 from hackingBuddyGPT.utils.llm_util import user_message
 
+# litellm already knows the correct base URL for OpenRouter (the project's default provider), and it
+# wants ``https://openrouter.ai/api/v1`` — passing the bare value below would send requests to the
+# wrong path. So this exact default is treated as "no override": only a base the user actually sets
+# to something else is forwarded to litellm. This is what lets an OpenAI-compatible gateway (a custom
+# ``openai/<model>`` endpoint, a local server, FreeToken, …) be reached via ``--llm.api_base``.
+_DEFAULT_API_BASE = "https://openrouter.ai/api"
+
 
 @configurable("litellm", "litellm-based unified LLM connection")
 @dataclass
@@ -29,7 +36,7 @@ class LiteLLM(LLM):
     api_key: str = parameter(desc="API key for the upstream", secret=True)
     model: str = parameter(desc="model name in litellm format, e.g. 'gpt-4o' or 'openrouter/anthropic/claude-3.5-sonnet'")
     context_size: int = parameter(desc="maximum context size of the model (used for prompt trimming)")
-    api_base: str = parameter(desc="base URL of the API", default="https://openrouter.ai/api")
+    api_base: str = parameter(desc="base URL of the API", default=_DEFAULT_API_BASE)
     api_timeout: int = parameter(desc="timeout for a single request in seconds", default=300)
     api_retries: int = parameter(desc="number of retries when running into rate-limits", default=3)
     provider: str | None = parameter(
@@ -135,17 +142,24 @@ class LiteLLM(LLM):
         that need the unprocessed completion, e.g. the web_api tool-calling flow.
         """
         extra_body = {"provider": {"only": [self.provider]}} if self.provider else None
-        return litellm.completion(
+        kwargs = dict(
             model=self.model,
             messages=messages,
             tools=tools,
             tool_choice=tool_choice,
-            # api_base=self.api_base, TODO: why is this not working anymore
             api_key=self.api_key,
             timeout=self.api_timeout,
             num_retries=self.api_retries,
             extra_body=extra_body,
         )
+        # Forward a custom base URL only when the user set one. The OpenRouter default is handled by
+        # litellm's own routing (from the ``openrouter/...`` model prefix), and passing the bare
+        # default here would point it at the wrong path — which is why this used to be disabled.
+        # With an explicit override (e.g. an ``openai/<model>`` gateway like FreeToken, or a local
+        # server), api_base must be forwarded or the request falls through to the real OpenAI API.
+        if self.api_base and self.api_base != _DEFAULT_API_BASE:
+            kwargs["api_base"] = self.api_base
+        return litellm.completion(**kwargs)
 
     def count_tokens(self, query) -> int:
         if isinstance(query, list):
