@@ -63,6 +63,7 @@ Experiments are structured into **use-cases**. Each becomes a `wintermute` sub-c
 | `WebTestingWithExplanation` | Autonomously tests a web page over HTTP while letting the LLM "talk" through its reasoning; includes an OWASP-style pentest playbook capability. |
 | `WebTestingWithShell` | Web testing with shell access to a Kali-style attacker box. |
 | `AdvancedWebTesting` | A top-level agent with no direct target access that delegates work to bounded **sub-agents** via a sub-agent capability. |
+| `PddlWebTesting` | **Planner-orchestrated** web pentest (the web counterpart of `PddlPrivEscLinux`): [Fast Downward](https://www.fast-downward.org) decides the next action from a PDDL model (recon → probe a vulnerability class → exploit → submit flag; plan → execute → observe → re-plan); the LLM only perceives (reads HTTP responses into facts) and grounds (turns a chosen class into HTTP requests), never deciding what to attack. Requires Fast Downward — see [Planner-driven pentesting](docs/pddl_privesc.md). |
 
 ### Web API
 
