@@ -9,6 +9,7 @@
 """
 
 import asyncio
+import os
 import tempfile
 import unittest
 from typing import List
@@ -147,15 +148,18 @@ def _log():
 
 
 def _make(flags="rootfile"):
+    report = os.path.join(tempfile.mkdtemp(), "report.md")
     uc = PddlWebTesting(
         llm=None,
         log=_log(),
         host="http://victim.test",
         flags=flags,
         use_llm=False,
+        report_path=report,
         limits=Limits(max_rounds=30, max_tokens=0, max_cost=0, max_duration=0),
     )
     uc.init()
+    uc._report_target = report  # stash for assertions
     return uc
 
 
@@ -173,6 +177,12 @@ class TestPlannerDrivenWebLoop(unittest.TestCase):
         trav_idx = next(i for i, r in enumerate(uc._http.requests) if "etc/passwd" in r)
         self.assertLess(recon_idx, trav_idx)
         self.assertTrue(uc._state.has("recon-done"))
+        # an end-of-run report is written and reflects the solved outcome + the flag
+        self.assertTrue(os.path.exists(uc._report_target))
+        report = open(uc._report_target, encoding="utf-8").read()
+        self.assertIn("SOLVED", report)
+        self.assertIn("FLAG.rootfile.GALF", report)
+        self.assertIn("path-traversal", report)
 
     def test_no_vulnerability_ends_unsolved(self):
         class Dead(FakeHTTP):
@@ -190,6 +200,10 @@ class TestPlannerDrivenWebLoop(unittest.TestCase):
         self.assertTrue(uc._state.has("recon-done"))
         for name in ("info-disclosure", "path-traversal", "idor", "auth-bypass", "sqli", "command-injection"):
             self.assertTrue(uc._state.has(f"enum-{name}"), f"{name} should have been probed")
+        # the report is still written on an unsolved run and records the no-flags outcome
+        self.assertTrue(os.path.exists(uc._report_target))
+        report = open(uc._report_target, encoding="utf-8").read()
+        self.assertIn("NO FLAGS", report)
 
 
 if __name__ == "__main__":

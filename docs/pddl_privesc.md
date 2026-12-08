@@ -64,6 +64,11 @@ Each round:
 When no live vector remains and every tried exploit is exhausted, Fast Downward reports the goal
 **unsolvable** and the run ends ("out of ideas").
 
+At the end of every run `PddlPrivEscLinux` writes a Markdown **report** (outcome, a per-category
+table of what was enumerated/found/exploited, the planner's decision trail and the findings). It
+defaults to `reports/pddl_privesc_report_<timestamp>.md` under the working directory; override with
+`--report_path=/path/to/report.md`. The report is also echoed into the run log.
+
 ### The optimism + replanning trick
 
 A classical planner needs a symbolic path to the goal, but at the start we know nothing, so no
@@ -157,6 +162,12 @@ wintermute PddlWebTesting \
     --llm.model=gpt-4o --llm.api_key=$OPENAI_API_KEY \
     --fast_downward_path=$HOME/fast-downward/fast-downward.py
 ```
+
+At the end of every run `PddlWebTesting` writes a Markdown **report** (outcome, flags
+submitted/missing, a per-class table of what was probed/found/exploited, the planner's decision
+trail and the findings). It defaults to `reports/pddl_web_testing_report_<timestamp>.md` under the
+working directory; override with `--report_path=/path/to/report.md`. The report is also echoed into
+the run log.
 
 Set `--flag_template`/`--flag_format_description`/`--flags` to the benchmark's real flag format.
 `--use_llm=False` runs purely on the deterministic probes (which alone catch exposed files, path

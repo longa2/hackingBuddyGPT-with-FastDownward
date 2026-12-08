@@ -25,6 +25,7 @@ planner does.
 
 import datetime
 import json
+import os
 from dataclasses import field
 from pathlib import Path
 from typing import Dict, List
@@ -85,6 +86,10 @@ class PddlWebTesting(AutonomousUseCase):
     follow_redirects: bool = parameter(desc="follow HTTP redirects", default=False)
     use_cookie_jar: bool = parameter(desc="persist cookies between requests", default=True)
     max_requests_per_action: int = parameter(desc="cap on HTTP requests issued per planner action", default=30)
+    report_path: str = parameter(
+        desc="where to write the end-of-run Markdown report (empty = reports/pddl_web_testing_<timestamp>.md)",
+        default="",
+    )
 
     fast_downward_path: str = parameter(desc="path to fast-downward.py (else auto-detect / $FAST_DOWNWARD)", default="")
     planner_search: str = parameter(desc="Fast Downward search config (empty = cost-optimal default)", default="")
@@ -104,6 +109,12 @@ class PddlWebTesting(AutonomousUseCase):
     _flag_re = None
     _domain: str = field(default="", init=False)
     _solved: bool = field(default=False, init=False)
+    # bookkeeping for the end-of-run report
+    _request_count: int = field(default=0, init=False)
+    _action_trail: List[str] = field(default_factory=list, init=False)
+    _findings: List[str] = field(default_factory=list, init=False)
+    _vector_classes: set = field(default_factory=set, init=False)
+    _started_at = None
 
     def init(self):
         # NB: UseCase.init is an async no-op; chaining to it would create an un-awaited coroutine.
@@ -139,6 +150,7 @@ class PddlWebTesting(AutonomousUseCase):
 
     # -- loop --------------------------------------------------------------------------------------
     async def before_run(self):
+        self._started_at = datetime.datetime.now()
         if not self._planner.available():
             raise PlannerError(
                 "Fast Downward is required for PddlWebTesting but was not found. See "
@@ -171,6 +183,7 @@ class PddlWebTesting(AutonomousUseCase):
         await self.log.status_message(
             f"Planner chose: {step.head}  (plan: {' -> '.join(s.head for s in plan.steps)}; cost {plan.cost})"
         )
+        self._action_trail.append(step.head)
 
         if step.head == "recon":
             await self._do_recon()
@@ -190,6 +203,107 @@ class PddlWebTesting(AutonomousUseCase):
             await self.log.status_message(f"Planner error: {e}")
             self.limits.cancel()
             return None
+
+    # -- end-of-run report -------------------------------------------------------------------------
+    async def after_run(self):
+        """Render a Markdown report of the run: outcome, flags, per-class status and findings.
+
+        Written at the end of the loop (and robust to failure — a reporting error never masks the
+        run's own result). The report reflects the structured facts the planner reasoned over, which
+        is what makes a planner-driven run easy to summarise deterministically.
+        """
+        try:
+            report = self._render_report()
+        except Exception as e:  # never let reporting break the run outcome
+            await self.log.status_message(f"(could not render report: {e})")
+            return
+
+        path = self.report_path or os.path.join(
+            "reports", f"pddl_web_testing_report_{datetime.datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}.md"
+        )
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(report)
+            await self.log.status_message(f"Run report written to: {os.path.abspath(path)}")
+        except OSError as e:
+            await self.log.status_message(f"(could not write report to {path}: {e})")
+        # also surface the report in the log/console so it is visible without opening the file
+        await self.log.status_message(report)
+
+    def _outcome_line(self) -> str:
+        submitted = self._submit.submitted_valid_flags
+        total = self._submit.valid_flags
+        reason = self.limits.reason
+        if self._solved:
+            return f"✅ SOLVED — all {len(total)} required flag(s) submitted."
+        tail = f" (stop reason: {reason})" if reason else ""
+        if submitted:
+            return f"◐ PARTIAL — {len(submitted)}/{len(total)} required flag(s) submitted{tail}."
+        return f"✗ NO FLAGS submitted{tail}."
+
+    def _render_report(self) -> str:
+        duration = (datetime.datetime.now() - self._started_at) if self._started_at else None
+        submitted = sorted(self._submit.submitted_valid_flags)
+        missing = sorted(self._submit.valid_flags - self._submit.submitted_valid_flags)
+
+        lines: List[str] = []
+        lines.append("# PDDL/Fast-Downward Web Pentest — Run Report")
+        lines.append("")
+        lines.append(f"- **Target:** {self.host}")
+        lines.append(f"- **Finished:** {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+        if duration is not None:
+            lines.append(f"- **Duration:** {str(duration).split('.')[0]}")
+        lines.append(f"- **Decision engine:** Fast Downward ({self.planner_search or FastDownwardPlanner.search})")
+        lines.append(f"- **LLM perception/grounding:** {'enabled' if (self.use_llm and self.llm) else 'disabled'}")
+        lines.append(f"- **HTTP requests issued:** {self._request_count}")
+        lines.append("")
+        lines.append("## Outcome")
+        lines.append("")
+        lines.append(self._outcome_line())
+        lines.append("")
+
+        lines.append("## Flags")
+        lines.append("")
+        lines.append(f"- Submitted ({len(submitted)}): " + (", ".join(f"`{f}`" for f in submitted) or "none"))
+        lines.append(f"- Missing ({len(missing)}): " + (", ".join(f"`{f}`" for f in missing) or "none"))
+        lines.append("")
+
+        lines.append("## Attack surface explored (planner-decided)")
+        lines.append("")
+        lines.append("| Vulnerability class | Probed | Vector found | Exploit attempted |")
+        lines.append("|---|---|---|---|")
+        for cat in self._categories:
+            probed = "yes" if self._state.has(cat.enum_fact) else "no"
+            vector = "yes" if cat.name in self._vector_classes else "no"
+            # the exploit was attempted if the planner ran its exploit action (success returns early
+            # before the exhausted-fact is set, so the trail is the accurate signal).
+            exploited = "yes" if cat.exploit_action in self._action_trail else "no"
+            lines.append(f"| {cat.name} | {probed} | {vector} | {exploited} |")
+        lines.append("")
+
+        lines.append("## Planner decision trail")
+        lines.append("")
+        lines.append(" → ".join(self._action_trail) if self._action_trail else "(no actions taken)")
+        lines.append("")
+
+        lines.append("## Findings")
+        lines.append("")
+        if self._findings:
+            for f in self._findings:
+                lines.append(f"- {f}")
+        else:
+            lines.append("- No exploitable vectors or flags were found within the modelled attack surface.")
+        lines.append("")
+
+        if self._surface and (self._surface.paths or self._surface.params):
+            lines.append("## Recon surface")
+            lines.append("")
+            lines.append(f"- Paths: {', '.join(f'`{p}`' for p in sorted(self._surface.paths)) or 'none'}")
+            lines.append(f"- Params: {', '.join(f'`{p}`' for p in sorted(self._surface.params)) or 'none'}")
+            lines.append("")
+
+        return "\n".join(lines)
 
     # -- recon -------------------------------------------------------------------------------------
     async def _do_recon(self):
@@ -219,6 +333,8 @@ class PddlWebTesting(AutonomousUseCase):
         self._state.set(cat.vec, found)
         if found:
             self._evidence[cat.name] = evidence
+            self._vector_classes.add(cat.name)
+            self._findings.append(f"**{cat.name}** vector: {evidence.splitlines()[0] if evidence else '(no detail)'}")
             await self.log.status_message(f"Perceived a live '{cat.name}' vector: {evidence}")
         else:
             self._evidence.pop(cat.name, None)
@@ -258,6 +374,7 @@ class PddlWebTesting(AutonomousUseCase):
     async def _run_probes(self, probes: List[WebProbe], label: str) -> str:
         """Issue each probe, log it as a tool call, and return the concatenated, framed responses."""
         message_id = await self.log.status_message(f"executing [{label}] ({len(probes)} request(s))")
+        self._request_count += len(probes)
         chunks: List[str] = []
         for probe in probes:
             tic = datetime.datetime.now()
@@ -278,6 +395,8 @@ class PddlWebTesting(AutonomousUseCase):
     async def _scan_and_submit_flags(self, responses: str):
         for flag in find_flags(responses, self._flag_re):
             verdict = await self._submit(flag)
+            if flag in self._submit.submitted_valid_flags:
+                self._findings.append(f"**flag submitted**: `{flag}`")
             await self.log.status_message(f"Flag candidate '{flag}' -> {verdict}")
             if self._solved:
                 await self.log.status_message("All required flags submitted. Marking the run solved.")
